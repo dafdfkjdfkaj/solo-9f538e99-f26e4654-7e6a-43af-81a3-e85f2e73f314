@@ -83,8 +83,20 @@
     $("chip-seq").textContent = last ? `#${last.seq}` : "—";
     $("chip-samples").textContent = last ? last.sample_count : "0";
 
+    const storeChip = $("chip-store");
+    if (!s.persisted) {
+      storeChip.className = "chip bad";
+      storeChip.textContent = "持久化：未启用";
+    } else if (last) {
+      storeChip.className = "chip good";
+      storeChip.textContent = s.restored ? `持久化：已恢复 #${last.seq}` : `持久化：已写入 #${last.seq}`;
+    } else {
+      storeChip.className = "chip";
+      storeChip.textContent = "持久化：空卷待首轮";
+    }
+
     $("served-meta").textContent = last
-      ? `轮次 #${last.seq} · 发布 ${fmtTime(last.published_at)} · ${last.mode === "trial" ? "试切" : "常规"} · 生效删标：${last.rules_text || "（无）"}`
+      ? `轮次 #${last.seq} · 发布 ${fmtTime(last.published_at)}${s.restored ? "（重启后恢复）" : ""} · ${last.mode === "trial" ? "试切" : "常规"} · 生效删标：${last.rules_text || "（无）"}`
       : "尚未发布";
     const samples = last ? last.samples : [];
     $("served-metrics").textContent = samples.length

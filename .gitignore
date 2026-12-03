@@ -4,3 +4,6 @@ __pycache__/
 .venv/
 venv/
 .env
+
+# local runtime data (compose volume path)
+data/

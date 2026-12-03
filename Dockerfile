@@ -11,8 +11,16 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
-RUN useradd --create-home --uid 1000 ops && chown -R ops:ops /app
+RUN useradd --create-home --uid 1000 ops \
+    && mkdir -p /data \
+    && chown -R ops:ops /app /data \
+    && chmod 0775 /data
 USER ops
+
+# Published rounds and the served /metrics snapshot are journaled below
+# OPS_DATA_DIR; mount a persistent volume there so a restart restores state.
+ENV OPS_DATA_DIR=/data
+VOLUME ["/data"]
 
 EXPOSE 8080 9101
 

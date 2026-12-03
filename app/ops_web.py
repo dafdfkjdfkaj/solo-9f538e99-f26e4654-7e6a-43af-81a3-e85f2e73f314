@@ -10,18 +10,29 @@ from typing import Optional
 from flask import Flask, Response, jsonify, render_template, request
 
 from .core import OpsService, RuleError, SampleConfigError, ScrapeError, parse_drop_rules, rules_to_text
+from .store import StateStore
+
+
+def _store_from_env() -> Optional[StateStore]:
+    data_dir = os.environ.get("OPS_DATA_DIR", "").strip()
+    return StateStore(data_dir) if data_dir else None
 
 
 def create_app(service: Optional[OpsService] = None) -> Flask:
     app = Flask(__name__)
     seeded_here = service is None
+    restored = False
     if service is None:
         service = OpsService(
             limit=int(os.environ.get("SERIES_LIMIT", "20")),
             sample_url=os.environ.get("SAMPLE_URL", "http://sample-source:9101/metrics"),
             scrape_timeout=float(os.environ.get("SCRAPE_TIMEOUT", "5")),
             sample_base=os.environ.get("SAMPLE_BASE") or None,
+            store=_store_from_env(),
         )
+        # Recovery already happened in OpsService.__init__; only a first start
+        # (nothing on the volume) may seed a fresh round.
+        restored = service.served_meta().get("seq") is not None
     app.config["service"] = service
 
     @app.get("/")
@@ -30,10 +41,9 @@ def create_app(service: Optional[OpsService] = None) -> Flask:
 
     @app.get("/metrics")
     def metrics():
-        samples = service.served_samples()
-        meta = service.served_meta()
+        body, meta = service.served_snapshot()
         return Response(
-            service.render_served(),
+            body,
             mimetype="text/plain; version=0.0.4",
             headers={
                 "X-Published-Seq": str(meta.get("seq") or ""),
@@ -136,7 +146,7 @@ def create_app(service: Optional[OpsService] = None) -> Flask:
     def healthz():
         return jsonify({"ok": True})
 
-    if seeded_here and os.environ.get("OPS_SEED", "1") == "1":
+    if seeded_here and not restored and os.environ.get("OPS_SEED", "1") == "1":
         _seed_async(service)
     return app
 

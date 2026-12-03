@@ -8,6 +8,7 @@ from app.core import OpsService
 from app.metrics_parse import render_samples
 from app.ops_web import create_app
 from app.sample_source import create_sample_app, SampleState
+from app.store import StateStore
 
 
 class FakeScraper:
@@ -295,3 +296,57 @@ def test_ops_proxy_reset_and_status(ops_client):
     status = client.get("/api/sample/status")
     assert status.status_code == 200
     assert status.get_json()["sample_count"] == len(sample_state.dataset)
+
+
+def test_state_reports_persistence_mode(ops_client):
+    client, _, _ = ops_client
+    state = client.get("/api/state").get_json()
+    assert state["persisted"] is False
+    assert state["restored"] is False
+
+
+def test_restart_over_http_restores_and_serves_without_source(tmp_path):
+    """Full HTTP path: publish, restart on the same volume, source stays down."""
+    state = SampleState()
+    volume = str(tmp_path / "data")
+
+    first = OpsService(
+        limit=8,
+        sample_url="http://sample/metrics",
+        scraper=FakeScraper(state),
+        sample_base="http://sample",
+        store=StateStore(volume),
+    )
+    app = create_app(first)
+    app.config.update(TESTING=True)
+    with app.test_client() as client:
+        job_id = client.post("/api/scrapes", json={"mode": "normal"}).get_json()["job"]["id"]
+        assert wait_job(client, job_id)["status"] == "accepted"
+        body = client.get("/metrics").get_data(as_text=True)
+        headers = client.get("/metrics").headers
+    first.shutdown()
+
+    def refuse(url, timeout):
+        raise RuntimeError("sample source offline")
+
+    second = OpsService(
+        limit=8,
+        sample_url="http://sample/metrics",
+        scraper=refuse,
+        sample_base="http://sample",
+        store=StateStore(volume),
+    )
+    restarted = create_app(second)
+    restarted.config.update(TESTING=True)
+    with restarted.test_client() as client:
+        served = client.get("/metrics")
+        assert served.get_data(as_text=True) == body
+        assert served.headers["X-Published-Seq"] == headers["X-Published-Seq"] == "1"
+        assert served.headers["X-Published-At"] == headers["X-Published-At"]
+        meta = client.get("/api/state").get_json()
+        assert meta["restored"] is True and meta["persisted"] is True
+        assert meta["last"]["seq"] == 1
+        failed_id = client.post("/api/scrapes", json={"mode": "normal"}).get_json()["job"]["id"]
+        assert wait_job(client, failed_id)["status"] == "failed"
+        assert client.get("/metrics").get_data(as_text=True) == body
+    second.shutdown()

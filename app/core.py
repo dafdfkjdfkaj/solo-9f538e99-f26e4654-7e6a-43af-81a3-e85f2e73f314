@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 import re
 import threading
 import time
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .metrics_parse import MetricsParseError, Sample, parse_samples, render_samples
+from .store import StateStore, StoreError
 
 LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 METRIC_PATTERN_RE = re.compile(r"^[A-Za-z_:*?\[\]0-9-]+$")
@@ -28,6 +30,10 @@ class SampleConfigError(ScrapeError):
 
 class RuleError(ValueError):
     """A drop-list could not be parsed."""
+
+
+class PublishError(RuntimeError):
+    """An admitted round could not be written to the data volume."""
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +332,130 @@ class CommitResult:
 
 
 # ---------------------------------------------------------------------------
+# Journal serialization
+# ---------------------------------------------------------------------------
+
+
+def _rules_record(rules: RuleSet) -> List[dict]:
+    return [{"metric": r.metric, "labels": list(r.labels)} for r in rules]
+
+
+def _rules_from_record(records) -> RuleSet:
+    out: List[DropRule] = []
+    for item in records or ():
+        if not isinstance(item, dict):
+            raise ValueError("drop rule record must be an object")
+        metric = item["metric"]
+        labels = item["labels"]
+        if not isinstance(metric, str) or not isinstance(labels, (list, tuple)):
+            raise ValueError("malformed drop rule record")
+        for label in labels:
+            if not isinstance(label, str) or not LABEL_RE.match(label):
+                raise ValueError(f"invalid persisted label name {label!r}")
+        out.append(DropRule(metric=metric, labels=tuple(str(x) for x in labels)))
+    return tuple(out)
+
+
+def _sample_record(sample: Sample) -> dict:
+    return {"name": sample.name, "labels": dict(sample.labels), "value": sample.value}
+
+
+def _sample_from_record(record) -> Sample:
+    if not isinstance(record, dict):
+        raise ValueError("sample record must be an object")
+    name = record["name"]
+    labels = record.get("labels") or {}
+    if not isinstance(name, str) or not isinstance(labels, dict):
+        raise ValueError("malformed sample record")
+    value = record["value"]
+    # Preserve ints as ints so a restored /metrics payload renders byte-for-byte
+    # like the one that was published.
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError("sample value must be numeric")
+    return Sample(name=name, labels={str(k): str(v) for k, v in labels.items()}, value=value)
+
+
+def _admission_record(admission: Admission) -> dict:
+    return {
+        "accepted": admission.accepted,
+        "limit": admission.limit,
+        "current_count": admission.current_count,
+        "prior_count": admission.prior_count,
+        "shared_count": admission.shared_count,
+        "distinct_count": admission.distinct_count,
+        "excess": admission.excess,
+        "prior_round_seqs": list(admission.prior_round_seqs),
+        "conflicts": [
+            {"name": c.name, "labels": [list(pair) for pair in c.labels], "originals": list(c.originals)}
+            for c in admission.conflicts
+        ],
+        "overflow_series": [
+            {"name": name, "labels": [list(pair) for pair in labels]}
+            for name, labels in admission.overflow_series
+        ],
+    }
+
+
+def _admission_from_record(record, samples: Sequence[Sample]) -> Admission:
+    if not isinstance(record, dict):
+        raise ValueError("admission record must be an object")
+    conflicts = tuple(
+        Conflict(
+            name=str(c["name"]),
+            labels=tuple((str(k), str(v)) for k, v in c["labels"]),
+            originals=tuple(str(o) for o in c.get("originals", ())),
+        )
+        for c in record.get("conflicts") or ()
+    )
+    overflow = tuple(
+        (str(item["name"]), tuple((str(k), str(v)) for k, v in item.get("labels") or ()))
+        for item in record.get("overflow_series") or ()
+    )
+    return Admission(
+        accepted=bool(record["accepted"]),
+        limit=int(record["limit"]),
+        current_count=int(record["current_count"]),
+        prior_count=int(record["prior_count"]),
+        shared_count=int(record["shared_count"]),
+        distinct_count=int(record["distinct_count"]),
+        excess=int(record["excess"]),
+        conflicts=conflicts,
+        effective_samples=tuple(samples),
+        prior_round_seqs=tuple(int(x) for x in record.get("prior_round_seqs") or ()),
+        overflow_series=overflow,
+    )
+
+
+def _round_record(round_: PublishedRound) -> dict:
+    return {
+        "seq": round_.seq,
+        "published_at": round_.published_at,
+        "mode": round_.mode,
+        "rules": _rules_record(round_.rules),
+        "scraped_count": round_.scraped_count,
+        "admission": _admission_record(round_.admission),
+        "samples": [_sample_record(s) for s in round_.samples],
+    }
+
+
+def _round_from_record(record) -> PublishedRound:
+    if not isinstance(record, dict):
+        raise ValueError("round record must be an object")
+    samples = tuple(_sample_from_record(item) for item in record["samples"])
+    admission = _admission_from_record(record["admission"], samples)
+    return PublishedRound(
+        seq=int(record["seq"]),
+        published_at=float(record["published_at"]),
+        mode=str(record["mode"]),
+        rules=_rules_from_record(record.get("rules")),
+        samples=samples,
+        series=frozenset(_series_key(s) for s in samples),
+        admission=admission,
+        scraped_count=int(record.get("scraped_count", len(samples))),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Default scraper
 # ---------------------------------------------------------------------------
 
@@ -390,6 +520,13 @@ class OpsService:
     Commits are serialized by ``_lock``; the round sequence number is assigned
     at commit time, so concurrent scrapes are accounted for in publish order
     regardless of which capture started or finished first.
+
+    When a :class:`~app.store.StateStore` is supplied, every accepted round is
+    journaled before it is acknowledged.  The served snapshot is only swapped
+    after the record is durable: a failed write leaves the round unpublished,
+    the rules untouched and the previous samples on /metrics.  On startup the
+    last complete record is restored (sequence, rules, history and served
+    samples); no scrape is started automatically.
     """
 
     def __init__(
@@ -401,6 +538,7 @@ class OpsService:
         max_workers: int = 4,
         history_limit: int = 100,
         sample_base: Optional[str] = None,
+        store: Optional[StateStore] = None,
     ) -> None:
         if limit < 1:
             raise ValueError("series limit must be >= 1")
@@ -410,8 +548,11 @@ class OpsService:
         self._scraper = scraper or default_scrape
         self._sample_base = sample_base or _derive_base(sample_url)
         self._history_limit = max(3, history_limit)
-        self._lock = threading.RLock()
-        self._idle = threading.Condition(self._lock)
+        self._store = store
+        self._lock = threading.RLock()  # publication ordering (briefly held around the journal write)
+        self._jobs_lock = threading.RLock()  # job bookkeeping, never held while writing to disk
+        self._serve_lock = threading.Lock()
+        self._idle = threading.Condition(self._jobs_lock)
         self._rules: RuleSet = ()
         self._history: List[PublishedRound] = []
         self._last: Optional[PublishedRound] = None
@@ -419,6 +560,58 @@ class OpsService:
         self._jobs: Dict[str, ScrapeJob] = {}
         self._active = 0
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="scrape")
+        self._restored = False
+        self.restore()
+
+    # -- persistence --------------------------------------------------------
+
+    def _persist_locked(self, state: dict) -> None:
+        if self._store is not None:
+            self._store.append(state)
+
+    def restore(self) -> Optional[PublishedRound]:
+        """Restore sequence, rules, history and served samples from the volume.
+
+        Only fully committed records are considered.  A corrupt or unreadable
+        journal is not fatal: the service starts empty and new publications
+        will append a complete record again.  No scrape is triggered here.
+        """
+        with self._lock:
+            if self._store is None:
+                self._restored = True
+                return self._last
+            try:
+                state = self._store.load()
+            except StoreError as exc:
+                logging.getLogger(__name__).error("state restore failed: %s", exc)
+                state = None
+            if state:
+                try:
+                    history = [_round_from_record(r) for r in state.get("history") or ()]
+                    rules = _rules_from_record(state.get("rules"))
+                    seq = int(state.get("seq") or 0)
+                    last_seq = state.get("last_seq")
+                    if history and max(r.seq for r in history) > seq:
+                        seq = max(r.seq for r in history)
+                    last: Optional[PublishedRound] = None
+                    if last_seq is not None:
+                        match = [r for r in history if r.seq == int(last_seq)]
+                        if not match:
+                            raise ValueError(f"journal names served round #{last_seq} that is missing")
+                        last = match[-1]
+                    elif history:
+                        last = history[-1]
+                    if not rules and last is not None:
+                        rules = last.rules
+                except (KeyError, TypeError, ValueError) as exc:
+                    logging.getLogger(__name__).error("state restore rejected malformed record: %s", exc)
+                else:
+                    self._history = history
+                    self._rules = rules
+                    self._seq = seq
+                    self._last = last
+            self._restored = True
+            return self._last
 
     # -- public state -------------------------------------------------------
 
@@ -435,20 +628,20 @@ class OpsService:
         return self._sample_base
 
     def current_rules(self) -> RuleSet:
-        with self._lock:
+        with self._serve_lock:
             return self._rules
 
     def last_published(self) -> Optional[PublishedRound]:
-        with self._lock:
+        with self._serve_lock:
             return self._last
 
     def history(self) -> List[PublishedRound]:
-        with self._lock:
+        with self._serve_lock:
             return list(self._history)
 
     def quota_preview(self) -> dict:
         """What the next round would share with the two most recent rounds."""
-        with self._lock:
+        with self._serve_lock:
             prior_rounds = self._history[-2:]
             series_map: Dict[Tuple, List[int]] = {}
             for round_ in prior_rounds:
@@ -472,26 +665,44 @@ class OpsService:
             }
 
     def served_samples(self) -> Tuple[Sample, ...]:
-        with self._lock:
-            return self._last.samples if self._last else ()
+        with self._serve_lock:
+            last = self._last
+        return last.samples if last else ()
 
     def served_meta(self) -> dict:
-        with self._lock:
-            if not self._last:
-                return {"seq": None, "published_at": None, "sample_count": 0}
-            return {
-                "seq": self._last.seq,
-                "published_at": self._last.published_at,
-                "sample_count": len(self._last.samples),
-                "rules_text": rules_to_text(self._last.rules),
-            }
+        with self._serve_lock:
+            last = self._last
+        if not last:
+            return {"seq": None, "published_at": None, "sample_count": 0}
+        return {
+            "seq": last.seq,
+            "published_at": last.published_at,
+            "sample_count": len(last.samples),
+            "rules_text": rules_to_text(last.rules),
+        }
 
     def render_served(self) -> str:
-        return render_samples(self.served_samples())
+        with self._serve_lock:
+            last = self._last
+        return render_samples(last.samples if last else ())
+
+    def served_snapshot(self) -> Tuple[str, dict]:
+        """Render samples and metadata under one lock so headers always match."""
+        with self._serve_lock:
+            last = self._last
+            if not last:
+                return "", {"seq": None, "published_at": None, "sample_count": 0}
+            meta = {
+                "seq": last.seq,
+                "published_at": last.published_at,
+                "sample_count": len(last.samples),
+                "rules_text": rules_to_text(last.rules),
+            }
+            return render_samples(last.samples), meta
 
     # -- commits ------------------------------------------------------------
 
-    def _commit_locked(self, samples: Sequence[Sample], mode: str, rules: RuleSet, scraped_count: int) -> CommitResult:
+    def _persist_round_locked(self, samples: Sequence[Sample], mode: str, rules: RuleSet, scraped_count: int) -> CommitResult:
         admission = evaluate_round(samples, rules, self._history, self._limit)
         proposed = rules
         if not admission.accepted:
@@ -517,13 +728,33 @@ class OpsService:
             admission=admission,
             scraped_count=scraped_count,
         )
-        self._seq = seq
-        self._history.append(round_)
-        if len(self._history) > self._history_limit:
-            self._history = self._history[-self._history_limit :]
-        # Rules and externally served samples change together, under one lock.
-        self._rules = rules
-        self._last = round_
+        history = list(self._history)
+        history.append(round_)
+        if len(history) > self._history_limit:
+            history = history[-self._history_limit :]
+
+        # Journal the complete next state before acknowledging the publish.
+        # The write happens under the bookkeeping lock (ordering is preserved),
+        # but /metrics reads the previous snapshot through _serve_lock and is
+        # never blocked by a slow or stuck disk.
+        state = {
+            "seq": seq,
+            "rules": _rules_record(rules),
+            "history": [_round_record(r) for r in history],
+            "last_seq": seq,
+        }
+        try:
+            self._persist_locked(state)
+        except StoreError as exc:
+            raise PublishError(str(exc)) from exc
+
+        # Only now commit to memory: rules and externally served samples change
+        # together, under the serve lock, after the record is durable.
+        with self._serve_lock:
+            self._seq = seq
+            self._history = history
+            self._rules = rules
+            self._last = round_
         return CommitResult(
             accepted=True,
             mode=mode,
@@ -541,8 +772,9 @@ class OpsService:
         if mode == "trial" and proposed_rules is None:
             raise ValueError("trial commits require a proposed drop rule set")
         with self._lock:
+            # Writers serialize on _lock, so a plain read here cannot race.
             rules = proposed_rules if mode == "trial" else self._rules
-            return self._commit_locked(samples, mode, rules, len(samples))
+            return self._persist_round_locked(samples, mode, rules, len(samples))
 
     # -- scraping jobs ------------------------------------------------------
 
@@ -559,7 +791,7 @@ class OpsService:
         if mode == "trial":
             proposed = parse_drop_rules(drop_rules_text or "")
         job = ScrapeJob(id=uuid.uuid4().hex[:10], mode=mode, rules_text=drop_rules_text if mode == "trial" else None)
-        with self._lock:
+        with self._jobs_lock:
             self._jobs[job.id] = job
             self._active += 1
             self._compact_jobs()
@@ -568,14 +800,14 @@ class OpsService:
         return self._snapshot_job(job.id)
 
     def _run_job(self, job_id: str, mode: str, proposed: Optional[RuleSet], retries: int, url: str) -> None:
-        with self._lock:
+        with self._jobs_lock:
             job = self._jobs[job_id]
             job.status = "capturing"
             job.started_at = time.time()
         payload: Optional[str] = None
         error: Optional[str] = None
         for attempt in range(retries + 1):
-            with self._lock:
+            with self._jobs_lock:
                 job.attempts = attempt + 1
             try:
                 payload = self._scraper(url, self._scrape_timeout)
@@ -597,7 +829,7 @@ class OpsService:
                 samples = None
 
         if samples is None:
-            with self._lock:
+            with self._jobs_lock:
                 job.status = "failed"
                 job.error = error or "scrape failed"
                 job.finished_at = time.time()
@@ -606,22 +838,29 @@ class OpsService:
 
         # Only the commit crosses the serialization point, so a slow/failed
         # capture never blocks other jobs and never touches served samples.
+        # An admitted round whose journal write fails is reported as a failed
+        # job: nothing is published, rules/history/previous samples are intact.
         try:
             result = self.commit(samples, mode=mode, proposed_rules=proposed)
+        except PublishError as exc:
+            with self._jobs_lock:
+                job.status = "failed"
+                job.error = f"persist failed, round not published: {exc}"
+                job.finished_at = time.time()
         except Exception as exc:  # noqa: BLE001 - keep the job observable
-            with self._lock:
+            with self._jobs_lock:
                 job.status = "failed"
                 job.error = f"commit {type(exc).__name__}: {exc}"
                 job.finished_at = time.time()
         else:
-            with self._lock:
+            with self._jobs_lock:
                 job.result = result
                 job.scraped_count = result.scraped_count
                 job.status = "accepted" if result.accepted else "rejected"
                 job.error = None
                 job.finished_at = time.time()
         finally:
-            with self._lock:
+            with self._jobs_lock:
                 self._finish_active()
 
     def _finish_active(self) -> None:
@@ -637,7 +876,7 @@ class OpsService:
             self._jobs.pop(job.id, None)
 
     def _snapshot_job(self, job_id: str) -> ScrapeJob:
-        with self._lock:
+        with self._jobs_lock:
             job = self._jobs.get(job_id)
             if job is None:
                 raise KeyError(job_id)
@@ -661,17 +900,17 @@ class OpsService:
         )
 
     def get_job(self, job_id: str) -> Optional[ScrapeJob]:
-        with self._lock:
+        with self._jobs_lock:
             job = self._jobs.get(job_id)
             return self._copy_job(job) if job else None
 
     def jobs(self) -> List[ScrapeJob]:
-        with self._lock:
+        with self._jobs_lock:
             return [self._copy_job(j) for j in sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)]
 
     def wait_idle(self, timeout: float = 10.0) -> bool:
         deadline = time.time() + timeout
-        with self._lock:
+        with self._jobs_lock:
             while self._active > 0:
                 remaining = deadline - time.time()
                 if remaining <= 0:
@@ -684,6 +923,8 @@ class OpsService:
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._store is not None:
+            self._store.close()
 
     # -- sample-source proxy ------------------------------------------------
 
@@ -726,9 +967,10 @@ class OpsService:
             raise ScrapeError(f"sample source unreachable at {self._sample_base}: {exc}") from exc
 
     def state(self) -> dict:
-        with self._lock:
-            history = list(self._history)
+        with self._jobs_lock:
             jobs = [self._copy_job(j) for j in sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)]
+        with self._serve_lock:
+            history = list(self._history)
             rules = self._rules
             last = self._last
         quota = self.quota_preview()
@@ -736,6 +978,8 @@ class OpsService:
             "limit": self._limit,
             "sample_url": self._sample_url,
             "sample_base": self._sample_base,
+            "persisted": self._store is not None,
+            "restored": self._restored and last is not None,
             "rules": [{"metric": r.metric, "labels": list(r.labels)} for r in rules],
             "rules_text": rules_to_text(rules),
             "quota": quota,
@@ -762,11 +1006,14 @@ __all__ = [
     "DropRule",
     "OpsService",
     "PublishedRound",
+    "PublishError",
     "RuleError",
     "RuleSet",
     "SampleConfigError",
     "ScrapeError",
     "ScrapeJob",
+    "StateStore",
+    "StoreError",
     "apply_rules",
     "default_scrape",
     "evaluate_round",

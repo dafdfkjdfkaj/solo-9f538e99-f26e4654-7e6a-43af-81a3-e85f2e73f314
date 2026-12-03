@@ -17,15 +17,23 @@ services:
   ops-console:
     build: .
     image: prom-cardinality-ops:local
-    command: ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "1", "--threads", "8", "--timeout", "120", "app.ops_web:create_app()"]    environment:
+    command: ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "1", "--threads", "8", "--timeout", "120", "app.ops_web:create_app()"]
+    environment:
       SERIES_LIMIT: "${SERIES_LIMIT:-20}"
       SAMPLE_URL: "http://sample-source:9101/metrics"
       SAMPLE_BASE: "http://sample-source:9101"
       SCRAPE_TIMEOUT: "${SCRAPE_TIMEOUT:-5}"
+      # Seed a fresh round only when the data volume has no published state.
       OPS_SEED: "${OPS_SEED:-1}"
+      OPS_DATA_DIR: "/data"
     ports:
       - "${OPS_PORT:-8080}:8080"
+    volumes:
+      - ops-data:/data
     depends_on:
       sample-source:
         condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  ops-data:

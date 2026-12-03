@@ -7,6 +7,7 @@ from .core import (  # noqa: F401
     DropRule,
     OpsService,
     PublishedRound,
+    PublishError,
     RuleError,
     SampleConfigError,
     ScrapeError,
