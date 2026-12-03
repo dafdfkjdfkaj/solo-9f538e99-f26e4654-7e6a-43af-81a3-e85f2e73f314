@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>时序准入 · Prometheus 高基数标签治理</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>时序准入控制台</h1>
+    <p class="sub">删标试切 · 配额核算 · 原子发布</p>
+  </div>
+  <div class="chips">
+    <span class="chip">时序上限 <b id="chip-limit">{{ limit }}</b></span>
+    <span class="chip">已发布 #<b id="chip-seq">—</b></span>
+    <span class="chip">对外样本 <b id="chip-samples">—</b></span>
+    <span class="chip" id="chip-source">样例源：检查中</span>
+  </div>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main>
+  <section class="card">
+    <div class="card-head">
+      <h2>1 · 抓取样例 /metrics</h2>
+      <p>抓取在后台执行。抓取等待或失败时，对外 <code>/metrics</code> 继续供出最近一次已发布的样本。</p>
+    </div>
+    <div class="grid two">
+      <div class="panel">
+        <h3>照常采样</h3>
+        <p class="hint">沿用当前已生效的删标规则，抓取成功即尝试发布。</p>
+        <button id="btn-normal" class="primary">抓取并发布</button>
+        <div id="normal-result" class="result"></div>
+      </div>
+      <div class="panel">
+        <h3>删标试切</h3>
+        <p class="hint">规则先只作用于本轮候选；通过准入后，删标规则与对外 /metrics 样本同批生效。</p>
+        <textarea id="drop-rules" spellcheck="false" placeholder="每行一条，例如：
+instance
+*: user_id
+http_requests_total: session_id
+# 支持通配：http_*: tenant"></textarea>
+        <div class="row">
+          <button id="btn-trial" class="primary">用此清单试切</button>
+          <button id="btn-validate" class="ghost">仅校验清单</button>
+          <span id="rule-check" class="hint"></span>
+        </div>
+        <div id="trial-result" class="result"></div>
+      </div>
+    </div>
+    <details class="jobs-wrap">
+      <summary>抓取任务（<span id="job-count">0</span>）</summary>
+      <table class="jobs">
+        <thead><tr><th>任务</th><th>模式</th><th>状态</th><th>样本</th><th>结果</th><th>耗时</th></tr></thead>
+        <tbody id="jobs-body"><tr><td colspan="6" class="empty">暂无任务</td></tr></tbody>
+      </table>
+    </details>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>2 · 已发布轮次与配额</h2>
+      <p>时序 = 指标名 + 剩余标签。本轮与前两轮已发布的样本合并去重后核算上限；旧样本保留其发布时的标签。</p>
+    </div>
+    <div class="grid two">
+      <div class="panel">
+        <h3>对外 /metrics 当前内容</h3>
+        <p class="hint" id="served-meta">尚未发布</p>
+        <pre id="served-metrics" class="mono">（空）</pre>
+      </div>
+      <div class="panel">
+        <h3>配额占用（前两轮已发布时序）</h3>
+        <p class="hint" id="quota-meta">—</p>
+        <div class="quota-bar"><div id="quota-fill"></div></div>
+        <pre id="quota-series" class="mono">（空）</pre>
+      </div>
+    </div>
+    <h3>最近一轮准入结果</h3>
+    <div id="last-admission" class="admission empty">尚未发布任何轮次</div>
+    <h3>历史轮次</h3>
+    <div id="history" class="history empty">尚无历史</div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>3 · 样例源</h2>
+      <p>本地样例支持更换数据、延迟响应或制造失败，用于验证等待与失败时的供数行为。</p>
+    </div>
+    <div class="grid two">
+      <div class="panel">
+        <h3>数据集</h3>
+        <p class="hint">JSON 数组，每项含 <code>name</code>、<code>labels</code>、<code>value</code>。</p>
+        <textarea id="dataset" spellcheck="false" class="tall"></textarea>
+        <div class="row">
+          <button id="btn-apply-dataset" class="primary">应用数据集</button>
+          <button id="btn-reset-sample" class="ghost">恢复默认</button>
+        </div>
+      </div>
+      <div class="panel">
+        <h3>响应行为</h3>
+        <label>延迟（毫秒）<input id="delay-ms" type="number" min="0" max="60000" value="0"></label>
+        <label>响应模式
+          <select id="sample-mode">
+            <option value="ok">正常返回</option>
+            <option value="error">HTTP 503 失败</option>
+            <option value="empty">空载荷</option>
+            <option value="garbage">畸形载荷</option>
+          </select>
+        </label>
+        <div class="row">
+          <button id="btn-apply-behavior" class="primary">应用行为</button>
+          <button id="btn-load-sample" class="ghost">读取当前配置</button>
+        </div>
+        <p class="hint" id="sample-status">—</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>并发抓取按发布顺序核算：提交时在锁内取号，失败或拒绝不占用序号。</span>
+</footer>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

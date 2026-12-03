@@ -1,0 +1,31 @@
+services:
+  sample-source:
+    build: .
+    image: prom-cardinality-ops:local
+    command: ["python", "-m", "app.sample_source"]
+    environment:
+      SAMPLE_PORT: "9101"
+    ports:
+      - "9101:9101"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9101/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+    restart: unless-stopped
+
+  ops-console:
+    build: .
+    image: prom-cardinality-ops:local
+    command: ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "1", "--threads", "8", "--timeout", "120", "app.ops_web:create_app()"]    environment:
+      SERIES_LIMIT: "${SERIES_LIMIT:-20}"
+      SAMPLE_URL: "http://sample-source:9101/metrics"
+      SAMPLE_BASE: "http://sample-source:9101"
+      SCRAPE_TIMEOUT: "${SCRAPE_TIMEOUT:-5}"
+      OPS_SEED: "${OPS_SEED:-1}"
+    ports:
+      - "${OPS_PORT:-8080}:8080"
+    depends_on:
+      sample-source:
+        condition: service_healthy
+    restart: unless-stopped
